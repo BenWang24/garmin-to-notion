@@ -2,8 +2,11 @@ name: Garmin to Notion Sync
 
 on:
   schedule:
-    # 每週六 09:00（台灣時間 UTC+8）= 每週六 01:00 UTC
-    - cron: '0 1 * * 6'
+    # 每天兩次（台灣時間 UTC+8）。避開整點，因為 GitHub 整點排程常延遲數小時。
+    # 03:17 台灣 = 19:17 UTC（前一天）：補齊前一天完整資料，週六 10:00 減重檢討前一定跑過
+    - cron: '17 19 * * *'
+    # 21:17 台灣 = 13:17 UTC：當天傍晚再補一次
+    - cron: '17 13 * * *'
   workflow_dispatch:
 
 jobs:
