@@ -110,6 +110,7 @@ def main() -> None:
     }
 
     commands = list(sync_map.keys()) if args.command == "all" else [args.command]
+    failed: list[str] = []
 
     for cmd in commands:
         if not db_check.get(cmd):
@@ -120,8 +121,16 @@ def main() -> None:
             sync_map[cmd]()
         except Exception as e:
             logger.error("Error during %s sync: %s", cmd, e, exc_info=args.verbose)
+            failed.append(cmd)
             if args.command != "all":
                 sys.exit(1)
+
+    # "all" keeps going after an error so one broken syncer doesn't block the rest,
+    # but the run must still fail at the end; otherwise expired Garmin tokens (429 on
+    # the OAuth exchange) show up as green runs while nothing reaches Notion.
+    if failed:
+        logger.error("Sync finished with errors in: %s", ", ".join(failed))
+        sys.exit(1)
 
 
 if __name__ == "__main__":
