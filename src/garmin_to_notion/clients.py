@@ -66,6 +66,59 @@ def _save_tokens_to_disk(tokens: dict) -> None:
         logger.warning("Failed to save tokens: %s", e)
 
 
+def _expires_at(tokens: dict | None) -> float:
+    """OAuth2 access-token expiry (epoch seconds); 0 when unknown."""
+    try:
+        return float((tokens or {}).get("oauth2", {}).get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _pick_tokens() -> tuple[dict | None, str]:
+    """Prefer whichever bundle has the newer OAuth2 token.
+
+    The GARMIN_TOKENS secret is frozen at login time, while the disk cache is
+    updated after every run. Always starting from the secret meant every run
+    re-did the OAuth2 exchange, and Garmin rate-limits that exchange (429)
+    from GitHub runners. A freshly set secret still wins over an older cache.
+    """
+    env, disk = _load_tokens_from_env(), _load_tokens_from_disk()
+    if env and disk:
+        if _expires_at(disk) > _expires_at(env):
+            return disk, "cached tokens"
+        return env, "GARMIN_TOKENS secret"
+    if env:
+        return env, "GARMIN_TOKENS secret"
+    if disk:
+        return disk, "cached tokens"
+    return None, ""
+
+
+def _refresh_oauth2_with_retry(garmin: GarminClient, waits: tuple[int, ...] = (60, 120, 240)) -> None:
+    """Exchange OAuth1 for a new OAuth2 token, backing off on 429."""
+    for attempt, wait in enumerate((*waits, None), start=1):
+        try:
+            garmin.garth.refresh_oauth2()
+            logger.info("OAuth2 token refreshed (attempt %d)", attempt)
+            return
+        except Exception as e:
+            if wait is None or "429" not in str(e):
+                raise
+            logger.warning("OAuth2 refresh rate-limited (attempt %d), waiting %ds...", attempt, wait)
+            time.sleep(wait)
+
+
+def persist_tokens(garmin: GarminClient | None) -> None:
+    """Write the client's current (possibly refreshed) tokens to the disk cache."""
+    if garmin is None or getattr(garmin, "garth", None) is None:
+        return
+    try:
+        garmin.garth.dump(str(TOKENSTORE_DIR))
+        logger.info("Current Garmin tokens saved to %s", TOKENSTORE_DIR)
+    except Exception as e:
+        logger.warning("Failed to save current tokens: %s", e)
+
+
 def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
     """Initialize GarminClient using pre-obtained OAuth tokens (no SSO login)."""
     import garth
@@ -89,6 +142,9 @@ def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
     garmin.garth.oauth2_token = garth.sso.OAuth2Token(
         **{k: v for k, v in oauth2.items() if k in garth.sso.OAuth2Token.__dataclass_fields__}
     )
+    if garmin.garth.oauth2_token.expired:
+        _refresh_oauth2_with_retry(garmin)
+    persist_tokens(garmin)
 
     # Load profile (socialProfile works with OAuth2 bearer tokens)
     try:
@@ -117,33 +173,22 @@ def init_clients(settings: Settings) -> Clients:
     """Initialize and authenticate both Garmin and Notion clients.
 
     Auth priority:
-    1. GARMIN_TOKENS env var (base64 JSON bundle from browser_login.py)
-    2. Cached tokens on disk (~/.garmin_tokens)
-    3. Fresh credential login with retry + backoff (last resort)
+    1. GARMIN_TOKENS secret or the disk cache (~/.garmin_tokens), whichever
+       holds the newer OAuth2 token; an expired OAuth2 token is refreshed with
+       backoff on 429 and the result is written back to the cache
+    2. Fresh credential login with retry + backoff (last resort)
     """
     logger.info("Authenticating with Garmin Connect...")
 
-    # 1. Try GARMIN_TOKENS env var
-    tokens = _load_tokens_from_env()
+    # 1–2. Use the newer of the GARMIN_TOKENS secret and the disk cache
+    tokens, source = _pick_tokens()
     if tokens:
         try:
             garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (GARMIN_TOKENS secret, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
+            logger.info("Garmin auth successful (%s, user: %s)", source, garmin.display_name)
             return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
         except Exception as e:
-            logger.warning("GARMIN_TOKENS failed: %s", e)
-
-    # 2. Try cached tokens on disk
-    tokens = _load_tokens_from_disk()
-    if tokens:
-        try:
-            garmin = _init_garmin_with_tokens(tokens)
-            logger.info("Garmin auth successful (cached tokens, user: %s)", garmin.display_name)
-            _save_tokens_to_disk(tokens)
-            return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
-        except Exception as e:
-            logger.warning("Cached tokens failed: %s", e)
+            logger.warning("%s failed: %s", source, e)
 
     # 3. Fresh login with retry (last resort)
     max_retries = 3
