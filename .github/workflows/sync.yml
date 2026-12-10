@@ -28,8 +28,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pip-
 
+      # Restore and save are split so refreshed tokens are kept even when a run
+      # fails (actions/cache only saves on success).
       - name: Restore Garmin tokens
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         id: garmin-tokens
         with:
           path: ~/.garmin_tokens
@@ -54,3 +56,10 @@ jobs:
           GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ vars.GARMIN_ACTIVITIES_FETCH_LIMIT || '1000' }}
           PYTHONPATH: src
         run: python -m garmin_to_notion all
+
+      - name: Save Garmin tokens
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.garmin_tokens
+          key: garmin-tokens-${{ github.run_id }}

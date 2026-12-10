@@ -125,6 +125,12 @@ def main() -> None:
             if args.command != "all":
                 sys.exit(1)
 
+    # Garmin refreshes its OAuth2 token lazily during API calls; keep the newest
+    # one for the next run so it doesn't have to exchange again (Garmin 429s that).
+    from garmin_to_notion.clients import persist_tokens
+
+    persist_tokens(clients.garmin)
+
     # "all" keeps going after an error so one broken syncer doesn't block the rest,
     # but the run must still fail at the end; otherwise expired Garmin tokens (429 on
     # the OAuth exchange) show up as green runs while nothing reaches Notion.
