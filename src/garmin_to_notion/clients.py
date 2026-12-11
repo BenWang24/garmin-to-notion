@@ -74,6 +74,10 @@ def _expires_at(tokens: dict | None) -> float:
         return 0.0
 
 
+def _running_in_ci() -> bool:
+    return os.getenv("GITHUB_ACTIONS") == "true" or os.getenv("CI") == "true"
+
+
 def _pick_tokens() -> tuple[dict | None, str]:
     """Prefer whichever bundle has the newer OAuth2 token.
 
@@ -94,8 +98,12 @@ def _pick_tokens() -> tuple[dict | None, str]:
     return None, ""
 
 
-def _refresh_oauth2_with_retry(garmin: GarminClient, waits: tuple[int, ...] = (60, 120, 240)) -> None:
-    """Exchange OAuth1 for a new OAuth2 token, backing off on 429."""
+def _refresh_oauth2_with_retry(garmin: GarminClient, waits: tuple[int, ...] = (90,)) -> None:
+    """Exchange OAuth1 for a new OAuth2 token, retrying once on 429.
+
+    Garmin answers repeated exchange attempts with more 429s, so hammering the
+    endpoint for minutes only prolongs the block. One retry, then give up.
+    """
     for attempt, wait in enumerate((*waits, None), start=1):
         try:
             garmin.garth.refresh_oauth2()
@@ -190,7 +198,21 @@ def init_clients(settings: Settings) -> Clients:
         except Exception as e:
             logger.warning("%s failed: %s", source, e)
 
-    # 3. Fresh login with retry (last resort)
+    # 3. Fresh login (last resort) — never in CI.
+    # The account uses MFA: every password login makes Garmin email a
+    # verification code that an unattended run can't enter, so CI runs only
+    # spammed the inbox and then crashed with "OAuth1 token is required for
+    # OAuth2 refresh". Set GARMIN_ALLOW_PASSWORD_LOGIN=1 to force it anyway.
+    if _running_in_ci() and os.getenv("GARMIN_ALLOW_PASSWORD_LOGIN") != "1":
+        logger.error(
+            "Garmin tokens could not be used and password login is disabled in CI "
+            "(it would trigger an MFA email). If the error above is 429, Garmin is "
+            "rate-limiting: wait and let the next run retry. If the tokens expired, "
+            "run `python scripts/browser_login.py` locally and update the "
+            "GARMIN_TOKENS secret."
+        )
+        raise SystemExit(1)
+
     max_retries = 3
     for attempt in range(1, max_retries + 1):
         try:
