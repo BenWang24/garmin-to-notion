@@ -58,7 +58,9 @@ class Settings:
 def load_settings(require_garmin: bool = True) -> Settings:
     """Load and validate all configuration from environment variables."""
     required = ["NOTION_TOKEN"]
-    if require_garmin:
+    # Saved tokens (GARMIN_TOKENS) are enough on their own; email and password
+    # are only needed for a fresh login, which CI never does.
+    if require_garmin and not os.getenv("GARMIN_TOKENS"):
         required += ["GARMIN_EMAIL", "GARMIN_PASSWORD"]
 
     missing = [var for var in required if not os.getenv(var)]

@@ -48,7 +48,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - name: Cache pip packages
         uses: actions/cache@v5
@@ -65,9 +65,9 @@ jobs:
         id: garmin-tokens
         with:
           path: ~/.garmin_tokens
-          key: garmin-tokens-${{ github.run_id }}
+          key: garmin-di-tokens-${{ github.run_id }}
           restore-keys: |
-            garmin-tokens-
+            garmin-di-tokens-
 
       - name: Install dependencies
         run: |
@@ -92,4 +92,4 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: ~/.garmin_tokens
-          key: garmin-tokens-${{ github.run_id }}
+          key: garmin-di-tokens-${{ github.run_id }}

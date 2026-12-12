@@ -1,7 +1,7 @@
 """Offline tests for Garmin auth: token reuse, 429 handling, CI password-login guard.
 
 Run:  PYTHONPATH=src python -m unittest discover -s tests -v
-No network and no real credentials are used; garth is patched.
+No network and no real credentials are used; garminconnect's network calls are patched.
 """
 
 from __future__ import annotations
@@ -15,31 +15,27 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import garth
+from garminconnect import Garmin
+from garminconnect.exceptions import (
+    GarminConnectAuthenticationError,
+    GarminConnectTooManyRequestsError,
+)
 
 from garmin_to_notion import clients
 
 
+def _jwt(expires_in: float) -> str:
+    def b64(obj: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    return f"{b64({'alg': 'HS256'})}.{b64({'exp': int(time.time() + expires_in), 'client_id': 'FAKE'})}.sig"
+
+
 def _bundle(expires_in: float) -> dict:
-    """A fake token bundle shaped like scripts/browser_login.py output."""
-    now = time.time()
     return {
-        "oauth1": {
-            "oauth_token": "fake-o1",
-            "oauth_token_secret": "fake-o1-secret",
-            "domain": "garmin.com",
-        },
-        "oauth2": {
-            "scope": "CONNECT_READ",
-            "jti": "fake",
-            "token_type": "Bearer",
-            "access_token": "fake-access",
-            "refresh_token": "fake-refresh",
-            "expires_in": int(expires_in),
-            "expires_at": int(now + expires_in),
-            "refresh_token_expires_in": 2592000,
-            "refresh_token_expires_at": int(now + 2592000),
-        },
+        "di_token": _jwt(expires_in),
+        "di_refresh_token": "fake-refresh-token",
+        "di_client_id": "FAKE",
     }
 
 
@@ -49,8 +45,7 @@ def _b64(bundle: dict) -> str:
 
 def _write_disk(directory: Path, bundle: dict) -> None:
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "oauth1_token.json").write_text(json.dumps(bundle["oauth1"]))
-    (directory / "oauth2_token.json").write_text(json.dumps(bundle["oauth2"]))
+    (directory / clients.TOKEN_FILENAME).write_text(json.dumps(bundle))
 
 
 class _Base(unittest.TestCase):
@@ -60,88 +55,91 @@ class _Base(unittest.TestCase):
         self.store = Path(self.tmp.name) / "garmin_tokens"
         self.summary = Path(self.tmp.name) / "summary.md"
 
-        self.env = mock.patch.dict(
+        env = mock.patch.dict(
             os.environ,
-            {
-                "GITHUB_ACTIONS": "true",
-                "GITHUB_STEP_SUMMARY": str(self.summary),
-                "GARMIN_TOKENS": "",
-                "GARMIN_EMAIL": "",
-                "GARMIN_PASSWORD": "",
-            },
+            {"GITHUB_ACTIONS": "true", "GITHUB_STEP_SUMMARY": str(self.summary), "GARMIN_TOKENS": ""},
             clear=False,
         )
-        self.env.start()
-        self.addCleanup(self.env.stop)
+        env.start()
+        self.addCleanup(env.stop)
         os.environ.pop("GARMIN_ALLOW_PASSWORD_LOGIN", None)
 
-        patches = [
+        self.login = mock.patch.object(Garmin, "login", autospec=True)
+        self.login_mock = self.login.start()
+        self.addCleanup(self.login.stop)
+        for patcher in (
             mock.patch.object(clients, "TOKENSTORE_DIR", self.store),
-            # Profile/settings lookups would hit the network; make them no-ops.
-            mock.patch.object(garth.Client, "connectapi", return_value={}),
-            mock.patch.object(clients.time, "sleep"),
             mock.patch.object(clients, "NotionClient"),
-        ]
-        self.mocks = [p.start() for p in patches]
-        for p in patches:
-            self.addCleanup(p.stop)
-        self.sleep = self.mocks[2]
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        sleeper = mock.patch.object(clients.time, "sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
 
     def settings(self):
         return mock.Mock(notion_token="fake-notion", garmin_email="", garmin_password="")
 
-    def refreshed_token(self) -> garth.sso.OAuth2Token:
-        return garth.sso.OAuth2Token(**_bundle(3600)["oauth2"])
+    def refresher(self, new_expires_in: float = 6 * 3600):
+        """Patch the DI refresh so it installs a new access token."""
+        def fake(client_self):
+            client_self.di_token = _jwt(new_expires_in)
+
+        return mock.patch("garminconnect.client.Client._refresh_di_token", autospec=True, side_effect=fake)
 
 
 class TokenReuse(_Base):
-    def test_valid_cached_token_skips_exchange(self):
+    def test_valid_cached_token_skips_refresh(self):
         _write_disk(self.store, _bundle(6 * 3600))
-        with mock.patch.object(garth.Client, "refresh_oauth2") as refresh:
+        with self.refresher() as refresh:
             clients.init_clients(self.settings())
         refresh.assert_not_called()
+        self.login_mock.assert_called_once()
 
     def test_cache_newer_than_secret_is_preferred(self):
-        old_secret = _bundle(-3600)  # expired secret
-        _write_disk(self.store, _bundle(6 * 3600))  # valid cache from a previous run
-        with mock.patch.dict(os.environ, {"GARMIN_TOKENS": _b64(old_secret)}):
-            with mock.patch.object(garth.Client, "refresh_oauth2") as refresh:
+        _write_disk(self.store, _bundle(6 * 3600))
+        with mock.patch.dict(os.environ, {"GARMIN_TOKENS": _b64(_bundle(-3600))}):
+            with self.refresher() as refresh:
                 clients.init_clients(self.settings())
         refresh.assert_not_called()
 
     def test_fresh_secret_beats_older_cache(self):
         _write_disk(self.store, _bundle(600))
-        fresh_secret = _bundle(6 * 3600)
-        with mock.patch.dict(os.environ, {"GARMIN_TOKENS": _b64(fresh_secret)}):
+        secret = _bundle(6 * 3600)
+        with mock.patch.dict(os.environ, {"GARMIN_TOKENS": _b64(secret)}):
             picked, source = clients._pick_tokens()
         self.assertEqual(source, "GARMIN_TOKENS secret")
-        self.assertEqual(picked["oauth2"]["expires_at"], fresh_secret["oauth2"]["expires_at"])
+        self.assertEqual(picked["di_token"], secret["di_token"])
+
+    def test_secret_accepts_raw_json_and_base64(self):
+        bundle = _bundle(3600)
+        for raw in (json.dumps(bundle), _b64(bundle)):
+            with mock.patch.dict(os.environ, {"GARMIN_TOKENS": raw}):
+                self.assertEqual(clients._load_tokens_from_env(), bundle)
 
     def test_token_about_to_expire_is_refreshed_up_front(self):
-        _write_disk(self.store, _bundle(60))  # inside the 5 minute margin
-        with mock.patch.object(garth.Client, "refresh_oauth2", autospec=True) as refresh:
-            refresh.side_effect = lambda self_: setattr(self_, "oauth2_token", self.refreshed_token())
+        _write_disk(self.store, _bundle(60))  # inside the 15 minute margin
+        with self.refresher() as refresh:
             clients.init_clients(self.settings())
         refresh.assert_called_once()
 
-    def test_expired_token_refreshed_and_saved_for_next_run(self):
+    def test_refreshed_token_is_saved_for_next_run(self):
         _write_disk(self.store, _bundle(-7200))
-        with mock.patch.object(garth.Client, "refresh_oauth2", autospec=True) as refresh:
-            refresh.side_effect = lambda self_: setattr(self_, "oauth2_token", self.refreshed_token())
+        with self.refresher(6 * 3600):
             clients.init_clients(self.settings())
-        saved = json.loads((self.store / "oauth2_token.json").read_text())
-        self.assertGreater(saved["expires_at"], time.time() + 3000)
+        saved = json.loads((self.store / clients.TOKEN_FILENAME).read_text())
+        self.assertGreater(clients._jwt_exp(saved["di_token"]), time.time() + 5 * 3600)
 
-    def test_expiry_is_logged(self):
-        _write_disk(self.store, _bundle(6 * 3600))
+    def test_expiry_is_logged_and_tokens_are_not(self):
+        bundle = _bundle(6 * 3600)
+        _write_disk(self.store, bundle)
         with self.assertLogs("garmin_to_notion.clients", level="INFO") as logs:
-            with mock.patch.object(garth.Client, "refresh_oauth2"):
-                clients.init_clients(self.settings())
+            clients.init_clients(self.settings())
         text = "\n".join(logs.output)
-        self.assertIn("OAuth2 expiry", text)
-        self.assertIn("Reusing still-valid OAuth2 token", text)
-        self.assertNotIn("fake-access", text)
-        self.assertNotIn("fake-o1-secret", text)
+        self.assertIn("Access-token expiry", text)
+        self.assertIn("Reusing still-valid access token", text)
+        self.assertNotIn(bundle["di_token"], text)
+        self.assertNotIn(bundle["di_refresh_token"], text)
 
 
 class FailureHandling(_Base):
@@ -151,43 +149,58 @@ class FailureHandling(_Base):
                 clients.init_clients(self.settings())
         return cm.exception.code, "\n".join(logs.output)
 
-    def test_429_in_ci_exits_without_password_login(self):
+    def test_429_in_ci_retries_once_then_exits_without_password_login(self):
         _write_disk(self.store, _bundle(-7200))
-        err = Exception("429 Client Error: Too Many Requests for url: https://connectapi.garmin.com/oauth-service/oauth/exchange/user/2.0")
-        with mock.patch.object(garth.Client, "refresh_oauth2", side_effect=err) as refresh, \
-             mock.patch("garminconnect.Garmin.login") as login:
+        err = GarminConnectAuthenticationError("DI token refresh failed: 429")
+        with mock.patch("garminconnect.client.Client._refresh_di_token", side_effect=err) as refresh:
             code, text = self._run_expecting_exit()
         self.assertEqual(code, 1)
         self.assertEqual(refresh.call_count, 2)  # first try + one retry
         self.sleep.assert_called_once_with(90)
-        login.assert_not_called()
+        self.login_mock.assert_not_called()  # no profile load and no password login
         self.assertIn("reason=rate_limited_429", text)
         self.assertIn("rate_limited_429", self.summary.read_text())
 
-    def test_rejected_token_is_classified_separately(self):
+    def test_rejected_refresh_token_is_classified_and_not_retried(self):
         _write_disk(self.store, _bundle(-7200))
-        err = Exception("401 Client Error: Unauthorized for url: https://connectapi.garmin.com/oauth-service/oauth/exchange/user/2.0")
-        with mock.patch.object(garth.Client, "refresh_oauth2", side_effect=err) as refresh, \
-             mock.patch("garminconnect.Garmin.login") as login:
+        err = GarminConnectAuthenticationError("DI token refresh failed: 401")
+        with mock.patch("garminconnect.client.Client._refresh_di_token", side_effect=err) as refresh:
             code, text = self._run_expecting_exit()
         self.assertEqual(code, 1)
-        self.assertEqual(refresh.call_count, 1)  # no point retrying a 401
+        self.assertEqual(refresh.call_count, 1)
         self.sleep.assert_not_called()
-        login.assert_not_called()
-        self.assertIn("reason=token_rejected_401_403", text)
+        self.login_mock.assert_not_called()
+        self.assertIn("reason=token_rejected_400_401_403", text)
 
-    def test_no_tokens_at_all_in_ci_still_refuses_password_login(self):
-        with mock.patch("garminconnect.Garmin.login") as login:
-            code, _ = self._run_expecting_exit()
+    def test_429_on_profile_load_is_classified_as_rate_limit(self):
+        _write_disk(self.store, _bundle(6 * 3600))
+        self.login_mock.side_effect = GarminConnectTooManyRequestsError("Too many requests")
+        code, text = self._run_expecting_exit()
         self.assertEqual(code, 1)
-        login.assert_not_called()
+        self.assertIn("reason=rate_limited_429", text)
+
+    def test_no_tokens_at_all_in_ci_refuses_password_login(self):
+        code, _ = self._run_expecting_exit()
+        self.assertEqual(code, 1)
+        self.login_mock.assert_not_called()
+
+    def test_old_garth_secret_is_rejected_with_instructions(self):
+        legacy = {"oauth1": {"oauth_token": "x"}, "oauth2": {"access_token": "y"}}
+        with mock.patch.dict(os.environ, {"GARMIN_TOKENS": _b64(legacy)}):
+            with self.assertLogs("garmin_to_notion.clients", level="INFO") as logs:
+                with self.assertRaises(SystemExit):
+                    clients.init_clients(self.settings())
+        self.assertIn("old garth-format tokens", "\n".join(logs.output))
+        self.login_mock.assert_not_called()
 
     def test_classifier(self):
-        self.assertEqual(clients._classify_auth_error("429 Client Error"), clients.REASON_RATE_LIMITED)
-        self.assertEqual(clients._classify_auth_error("403 Forbidden"), clients.REASON_TOKEN_REJECTED)
-        self.assertEqual(clients._classify_auth_error("boom"), clients.REASON_OTHER)
-        # 429 must not match digits inside a longer number.
-        self.assertEqual(clients._classify_auth_error("took 14290 ms"), clients.REASON_OTHER)
+        c = clients._classify_auth_error
+        self.assertEqual(c("429 Client Error"), clients.REASON_RATE_LIMITED)
+        self.assertEqual(c(GarminConnectTooManyRequestsError("x")), clients.REASON_RATE_LIMITED)
+        self.assertEqual(c("DI token refresh failed: 401"), clients.REASON_TOKEN_REJECTED)
+        self.assertEqual(c(GarminConnectAuthenticationError("bad")), clients.REASON_TOKEN_REJECTED)
+        self.assertEqual(c("boom"), clients.REASON_OTHER)
+        self.assertEqual(c("took 14290 ms"), clients.REASON_OTHER)  # 429 inside a longer number
 
 
 class Helpers(unittest.TestCase):
@@ -199,9 +212,14 @@ class Helpers(unittest.TestCase):
 
     def test_needs_refresh_margin(self):
         now = 1_000_000.0
-        self.assertTrue(clients._needs_refresh(now + 299, now))
-        self.assertFalse(clients._needs_refresh(now + 301, now))
-        self.assertTrue(clients._needs_refresh(now - 1, now))
+        self.assertTrue(clients._needs_refresh(now + 899, now))
+        self.assertFalse(clients._needs_refresh(now + 901, now))
+        self.assertTrue(clients._needs_refresh(0, now))  # unknown expiry -> refresh
+
+    def test_jwt_exp_handles_garbage(self):
+        self.assertEqual(clients._jwt_exp("not-a-jwt"), 0.0)
+        self.assertEqual(clients._jwt_exp(None), 0.0)
+        self.assertGreater(clients._jwt_exp(_jwt(100)), time.time())
 
 
 if __name__ == "__main__":
