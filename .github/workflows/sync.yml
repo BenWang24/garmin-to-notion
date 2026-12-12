@@ -2,25 +2,56 @@ name: Garmin to Notion Sync
 
 on:
   schedule:
-    # 每天一次（台灣時間 UTC+8）。避開整點，因為 GitHub 整點排程常延遲數小時。
-    # 03:17 台灣 = 19:17 UTC（前一天）：補齊前一天完整資料，週六 10:00 減重檢討前一定跑過。
-    # 每次抓過去 30 天，漏跑會自動補齊；少跑可減少 token 換發，降低 Garmin 429 限流。
+    # 台灣時間 UTC+8，避開整點（GitHub 整點排程常延遲數小時）。
+    # 03:17 台灣 = 19:17 UTC（前一天）：主要的一次，補齊前一天完整資料，週六 10:00 減重檢討前一定跑過。
     - cron: '17 19 * * *'
+    # 補跑：Garmin 對 GitHub 機房 IP 偶爾回 429，主要那次失敗時隔幾小時再試。
+    # 09:17 台灣 = 01:17 UTC、15:17 台灣 = 07:17 UTC。
+    # 當天（台灣日期）已有成功的執行，gate 工作會直接略過這兩次，不會重複同步。
+    - cron: '17 1 * * *'
+    - cron: '17 7 * * *'
   workflow_dispatch:
 
+# 同一時間只跑一個，避免重疊執行同時去換 token 增加 429 機率。
+concurrency:
+  group: garmin-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+
 jobs:
-  sync:
+  gate:
+    # 排程補跑前先看「今天是否已成功」；手動執行永遠會跑。
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+
+      - name: Already synced today?
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/check_synced_today.sh
+
+  sync:
+    needs: gate
+    if: needs.gate.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Cache pip packages
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pip
           key: ${{ runner.os }}-pip-${{ hashFiles('**/requirements.txt') }}
@@ -30,7 +61,7 @@ jobs:
       # Restore and save are split so refreshed tokens are kept even when a run
       # fails (actions/cache only saves on success).
       - name: Restore Garmin tokens
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         id: garmin-tokens
         with:
           path: ~/.garmin_tokens
@@ -58,7 +89,7 @@ jobs:
 
       - name: Save Garmin tokens
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.garmin_tokens
           key: garmin-tokens-${{ github.run_id }}
