@@ -2,7 +2,7 @@
 
 Sync your Garmin fitness data to beautiful Notion databases — activities, personal records, steps, sleep, workouts, and monthly summaries. Fully automated via GitHub Actions, 3 times a day.
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue)
+![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Sync: GitHub Actions](https://img.shields.io/badge/sync-GitHub%20Actions-purple)
 
@@ -54,6 +54,16 @@ Go to your fork's **Settings → Secrets and variables → Actions → Secrets**
 | `GARMIN_EMAIL` | Your Garmin Connect email |
 | `GARMIN_PASSWORD` | Your Garmin Connect password |
 | `NOTION_TOKEN` | Your Notion integration token |
+
+### Garmin login for GitHub Actions (`GARMIN_TOKENS`)
+
+GitHub runners cannot log in to Garmin reliably (Garmin answers 429 and the account may use MFA), so the workflow uses saved tokens instead of your password:
+
+1. On **your own computer** run `python scripts/garmin_login.py` (Python 3.12+, `pip install -r requirements.txt`). Enter your password and the MFA code when asked.
+2. Copy the single line it prints into the secret **`GARMIN_TOKENS`**.
+3. The tokens renew themselves on every run and are kept in the Actions cache. If a run fails with `token_rejected` in the log, repeat steps 1–2. If it says `rate_limited_429`, Garmin is rate-limiting; the next scheduled retry usually passes.
+
+CI never falls back to a password login. `GARMIN_EMAIL` / `GARMIN_PASSWORD` are only needed for local runs.
 
 ### Step 5: Set Variables (optional)
 
