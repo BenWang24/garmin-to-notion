@@ -9,7 +9,8 @@ Usage:
     python scripts/garmin_login.py            # asks for email / password / MFA
     GARMIN_EMAIL=you@example.com python scripts/garmin_login.py
 
-The token string is printed to stdout (instructions go to stderr). Put it in the
+The token string is printed to stdout; prompts and instructions go to stderr, so
+`python scripts/garmin_login.py > token.txt` works. Put it in the
 GitHub secret GARMIN_TOKENS:
     Settings -> Secrets and variables -> Actions -> GARMIN_TOKENS -> Update
 
@@ -28,8 +29,14 @@ from pathlib import Path
 from garminconnect import Garmin
 
 
+def ask(prompt: str) -> str:
+    """Prompt on stderr so stdout carries only the token (safe to redirect to a file)."""
+    print(prompt, end="", file=sys.stderr, flush=True)
+    return input().strip()
+
+
 def main() -> int:
-    email = os.getenv("GARMIN_EMAIL") or input("Garmin email: ").strip()
+    email = os.getenv("GARMIN_EMAIL") or ask("Garmin email: ")
     password = getpass.getpass("Garmin password (hidden): ")
     if not email or not password:
         print("Email and password are required.", file=sys.stderr)
@@ -39,7 +46,7 @@ def main() -> int:
         garmin = Garmin(
             email,
             password,
-            prompt_mfa=lambda: input("Garmin MFA code (check your email): ").strip(),
+            prompt_mfa=lambda: ask("Garmin MFA code (check your email): "),
         )
         try:
             garmin.login(tokenstore=tmp)
