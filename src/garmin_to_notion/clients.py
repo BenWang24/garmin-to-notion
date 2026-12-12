@@ -6,8 +6,10 @@ import base64
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from garminconnect import Garmin as GarminClient
@@ -18,6 +20,17 @@ from garmin_to_notion.config import Settings
 logger = logging.getLogger(__name__)
 
 TOKENSTORE_DIR = Path(os.getenv("GARMIN_TOKENSTORE", "~/.garmin_tokens")).expanduser()
+
+# An OAuth2 token that expires within this many seconds is refreshed up front,
+# where the 429 retry logic lives, instead of mid-sync where garth would refresh
+# it silently with no retry at all.
+EXPIRY_MARGIN_SECONDS = 300
+
+# Stable reason codes written to the log (and the job summary) when auth fails,
+# so a failed run can be classified at a glance.
+REASON_RATE_LIMITED = "rate_limited_429"
+REASON_TOKEN_REJECTED = "token_rejected_401_403"
+REASON_OTHER = "other"
 
 
 @dataclass
@@ -74,6 +87,46 @@ def _expires_at(tokens: dict | None) -> float:
         return 0.0
 
 
+def _describe_expiry(expires_at: float, now: float | None = None) -> str:
+    """Human-readable OAuth2 expiry for the log, e.g. '2026-12-12 05:10:00 UTC (valid for 3h12m)'."""
+    if not expires_at:
+        return "unknown"
+    now = time.time() if now is None else now
+    delta = int(expires_at - now)
+    hours, rem = divmod(abs(delta), 3600)
+    span = f"{hours}h{rem // 60:02d}m"
+    when = datetime.fromtimestamp(expires_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return f"{when} ({'valid for ' + span if delta >= 0 else 'expired ' + span + ' ago'})"
+
+
+def _needs_refresh(expires_at: float, now: float | None = None) -> bool:
+    """True when the OAuth2 token is expired or about to be (within the margin)."""
+    now = time.time() if now is None else now
+    return expires_at - now < EXPIRY_MARGIN_SECONDS
+
+
+def _classify_auth_error(error: BaseException | str) -> str:
+    """Tell a rate limit apart from a token Garmin no longer accepts."""
+    text = str(error)
+    if re.search(r"\b429\b", text):
+        return REASON_RATE_LIMITED
+    if re.search(r"\b(401|403)\b", text):
+        return REASON_TOKEN_REJECTED
+    return REASON_OTHER
+
+
+def _write_job_summary(line: str) -> None:
+    """Append one line to the GitHub job summary (no-op outside Actions)."""
+    path = os.getenv("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
 def _running_in_ci() -> bool:
     return os.getenv("GITHUB_ACTIONS") == "true" or os.getenv("CI") == "true"
 
@@ -87,6 +140,11 @@ def _pick_tokens() -> tuple[dict | None, str]:
     from GitHub runners. A freshly set secret still wins over an older cache.
     """
     env, disk = _load_tokens_from_env(), _load_tokens_from_disk()
+    logger.info(
+        "OAuth2 expiry - GARMIN_TOKENS secret: %s; cached tokens: %s",
+        _describe_expiry(_expires_at(env)) if env else "not available",
+        _describe_expiry(_expires_at(disk)) if disk else "not available",
+    )
     if env and disk:
         if _expires_at(disk) > _expires_at(env):
             return disk, "cached tokens"
@@ -150,8 +208,16 @@ def _init_garmin_with_tokens(tokens: dict) -> GarminClient:
     garmin.garth.oauth2_token = garth.sso.OAuth2Token(
         **{k: v for k, v in oauth2.items() if k in garth.sso.OAuth2Token.__dataclass_fields__}
     )
-    if garmin.garth.oauth2_token.expired:
+    expires_at = float(getattr(garmin.garth.oauth2_token, "expires_at", 0) or 0)
+    if _needs_refresh(expires_at):
+        logger.info("OAuth2 token expires/expired: %s - exchanging for a new one", _describe_expiry(expires_at))
         _refresh_oauth2_with_retry(garmin)
+        logger.info(
+            "New OAuth2 token expires: %s",
+            _describe_expiry(float(garmin.garth.oauth2_token.expires_at)),
+        )
+    else:
+        logger.info("Reusing still-valid OAuth2 token, no exchange needed: %s", _describe_expiry(expires_at))
     persist_tokens(garmin)
 
     # Load profile (socialProfile works with OAuth2 bearer tokens)
@@ -196,7 +262,10 @@ def init_clients(settings: Settings) -> Clients:
             logger.info("Garmin auth successful (%s, user: %s)", source, garmin.display_name)
             return Clients(garmin=garmin, notion=NotionClient(auth=settings.notion_token))
         except Exception as e:
+            reason = _classify_auth_error(e)
             logger.warning("%s failed: %s", source, e)
+            logger.error("GARMIN_AUTH_FAILURE reason=%s source=%s", reason, source)
+            _write_job_summary(f"**Garmin auth failed** - reason: `{reason}` (source: {source})")
 
     # 3. Fresh login (last resort) — never in CI.
     # The account uses MFA: every password login makes Garmin email a
